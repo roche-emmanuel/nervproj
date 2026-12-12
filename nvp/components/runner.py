@@ -4,6 +4,7 @@ import copy
 import logging
 import os
 import re
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -29,6 +30,13 @@ class ScriptRunner(NVPComponent):
         NVPComponent.__init__(self, ctx)
 
         self.scripts = ctx.get_config().get("scripts", {})
+
+        # Names of the scripts (with "cmds") currently running: used to detect recursive calls.
+        self.script_stack = []
+
+        # Log files opened by the scripts (with "cmds") currently running: the commands executed
+        # by a script sequence write their outputs in the log file of that sequence (if any).
+        self.log_stack = []
 
         # Also extend the parser:
         ctx.define_subparsers("main", {"run": None})
@@ -215,6 +223,8 @@ class ScriptRunner(NVPComponent):
             if args is not None:
                 if "script" in desc2:
                     desc2["script"] += f" {args}"
+                elif "cmds" in desc2:
+                    self.throw("Cannot append arguments '%s' to script '%s': it runs multiple commands.", args, sname)
                 else:
                     for key in ["cmd", f"cmd.{self.platform}"]:
                         if key in desc2:
@@ -223,11 +233,18 @@ class ScriptRunner(NVPComponent):
             # Finally we run that script and return:
             return self.run_script_desc(desc2, sname, proj, script_args)
 
-        cmd = self.ctx.resolve_object(desc, "cmd")
+        # If the script contains a list of commands, then we run them in sequence:
+        if "cmds" in desc:
+            return self.run_script_sequence(desc, script_name, proj, script_args)
+
+        return self.run_command_desc(desc, script_name, proj, script_args)
+
+    def get_base_placeholders(self, desc, script_name: str, proj: NVPProject | None):
+        """Build the placeholders available in a script desc (project dirs, script 'vars', etc.)"""
 
         # Add all the known projects root dirs:
         hlocs = self.ctx.get_known_vars()
-        
+
         # Note the project root dir below might still be None:
         hlocs["${PROJECT_ROOT_DIR}"] = proj.get_root_dir() if proj is not None else self.ctx.get_root_dir()
         hlocs["${NVP_ROOT_DIR}"] = self.ctx.get_root_dir()
@@ -238,6 +255,214 @@ class ScriptRunner(NVPComponent):
         if "vars" in desc:
             for k, v in desc["vars"].items():
                 hlocs["${" + k + "}"] = self.fill_placeholders(v, hlocs)
+
+        return hlocs
+
+    def add_param_placeholders(self, hlocs, desc):
+        """Add the script parameters (global and from the script 'params') to the placeholders"""
+        sparams = self.get_script_parameters()
+        # logger.info("Using script parameters: %s", sparams)
+        for pname, pvalue in sparams.items():
+            hlocs[f"${{{pname}}}"] = self.fill_placeholders(pvalue, hlocs)
+
+        if "params" in desc:
+            params = desc["params"]
+            for pname, pvalue in params.items():
+                hlocs[f"${{{pname}}}"] = self.fill_placeholders(pvalue, hlocs)
+
+    def split_command(self, cmd: str):
+        """Split a command string into a list of arguments, honoring the quotes."""
+        if self.is_windows:
+            # Keep the backslashes of the windows paths:
+            cmd = cmd.replace("\\", "\\\\")
+        return shlex.split(cmd)
+
+    def merge_desc(self, base, overrides):
+        """Return a copy of a script desc where the overrides are applied.
+
+        The entries that are dicts in both descs (eg. 'vars', 'env_vars') are merged, the other ones are replaced."""
+        res = copy.deepcopy(base)
+        for key, val in overrides.items():
+            if isinstance(val, dict) and isinstance(res.get(key), dict):
+                res[key].update(copy.deepcopy(val))
+            else:
+                res[key] = copy.deepcopy(val)
+        return res
+
+    def is_cmd_key(self, key):
+        """Check if a given script desc key is a 'cmd' entry (eg. 'cmd', 'cmd.windows', 'cmd.myhost')"""
+        return key == "cmd" or key.startswith("cmd.")
+
+    def run_script_sequence(self, desc, script_name: str, proj: NVPProject | None, script_args=None):
+        """Run the commands listed in the 'cmds' entry of a script desc, one after the other.
+
+        The sequence stops on the first command that fails, and that command return code is returned.
+
+        Each entry in 'cmds' is either a command (string or list of arguments), or a dict with a 'cmd' entry
+        and the settings overriding the ones of the script for that command only.
+        A command starting with 'nvp' runs the corresponding nvp script/command."""
+
+        cmds = desc["cmds"]
+        self.check(
+            not any(self.is_cmd_key(key) for key in desc), "Script '%s' cannot have both 'cmd' and 'cmds'.", script_name
+        )
+        self.check(
+            isinstance(cmds, list) and len(cmds) > 0, "Script '%s': 'cmds' should be a non-empty list.", script_name
+        )
+        self.check(
+            not desc.get("auto_restart", False), "Script '%s': 'auto_restart' is not supported with 'cmds'.", script_name
+        )
+        self.check(
+            not script_args,
+            "Script '%s' runs multiple commands and doesn't support additional arguments (got %s).",
+            script_name,
+            script_args,
+        )
+
+        # Normalize the entries:
+        entries = []
+        for idx, entry in enumerate(cmds):
+            if isinstance(entry, (str, list)):
+                entry = {"cmd": entry}
+
+            self.check(isinstance(entry, dict), "Script '%s': invalid entry #%d in 'cmds'.", script_name, idx + 1)
+            self.check(
+                any(self.is_cmd_key(key) for key in entry),
+                "Script '%s': missing 'cmd' in entry #%d.",
+                script_name,
+                idx + 1,
+            )
+            entries.append(entry)
+
+        # Settings that apply to the sequence as a whole, and not to each command:
+        seq_keys = ("cmds", "log_file", "lock_file", "auto_restart", "restart_delay")
+        base_desc = {key: val for key, val in desc.items() if key not in seq_keys}
+
+        num = len(entries)
+
+        if self.get_param("show_script_help", False):
+            logger.info("Script '%s' runs %d commands in sequence:", script_name, num)
+            for idx, entry in enumerate(entries):
+                logger.info("%d. %s", idx + 1, self.ctx.resolve_object(self.merge_desc(base_desc, entry), "cmd"))
+            return 0
+
+        self.check(script_name not in self.script_stack, "Recursive call of script '%s'.", script_name)
+
+        hlocs = self.get_base_placeholders(desc, script_name, proj)
+        self.add_param_placeholders(hlocs, desc)
+
+        lockfile = None
+        if "lock_file" in desc:
+            lockfile = self.fill_placeholders(desc["lock_file"], hlocs)
+            self.make_folder(self.get_parent_folder(lockfile))
+
+            if self.file_exists(lockfile):
+                logger.warning("'%s' prevented: lock file exists (%s). ", script_name, lockfile)
+                return 1
+
+            Path(lockfile).touch()
+
+        logfile = None
+        rcode = 0
+        self.script_stack.append(script_name)
+
+        try:
+            if "log_file" in desc:
+                logfile = open(self.fill_placeholders(desc["log_file"], hlocs), "w", encoding="utf-8")
+                self.log_stack.append(logfile)
+
+            for idx, entry in enumerate(entries):
+                rcode = self.run_sequence_entry(self.merge_desc(base_desc, entry), entry, script_name, proj, idx, num)
+
+                if rcode is None or rcode != 0:
+                    rcode = rcode or 1
+                    logger.error(
+                        "Script '%s': command %d/%d failed (rcode=%s), aborting the sequence.",
+                        script_name,
+                        idx + 1,
+                        num,
+                        rcode,
+                    )
+                    break
+        finally:
+            self.script_stack.pop()
+
+            if logfile is not None:
+                self.log_stack.pop()
+                logfile.close()
+
+            if lockfile is not None:
+                self.remove_file(lockfile)
+
+        return rcode
+
+    def run_sequence_entry(self, desc, entry, script_name: str, proj: NVPProject | None, idx, num):
+        """Run one command of a script sequence.
+
+        'desc' contains the settings of the script updated with the ones from the command 'entry'."""
+
+        cmd = self.ctx.resolve_object(desc, "cmd")
+        if cmd is None:
+            logger.info("[%s] (%d/%d) No command for this platform, skipping.", script_name, idx + 1, num)
+            return 0
+
+        words = cmd if isinstance(cmd, list) else cmd.split()
+        self.check(len(words) > 0, "Script '%s': empty command in entry #%d.", script_name, idx + 1)
+        logger.info("[%s] (%d/%d) %s", script_name, idx + 1, num, cmd)
+
+        if words[0] != "nvp":
+            return self.run_command_desc(desc, script_name, proj, shell_split=True)
+
+        # This is a call to nvp: fill the placeholders and split the arguments.
+        hlocs = self.get_base_placeholders(desc, script_name, proj)
+        self.add_param_placeholders(hlocs, desc)
+
+        if isinstance(cmd, str):
+            words = self.split_command(self.fill_placeholders(cmd, hlocs))
+        else:
+            words = [self.fill_placeholders(elem, hlocs) for elem in cmd]
+
+        args = words[1:]
+
+        if len(args) > 0 and self.has_script(args[0]):
+            # Run that script directly. It uses its own settings, only updated with the overrides
+            # from the entry itself (the settings of the parent script are not forwarded):
+            sname = args[0]
+            self.check(sname not in self.script_stack, "Recursive call of script '%s' from '%s'.", sname, script_name)
+
+            sdesc = self.get_script_desc(sname, proj)
+            overrides = {key: val for key, val in entry.items() if not self.is_cmd_key(key)}
+            if len(overrides) > 0:
+                sdesc = self.merge_desc(sdesc, overrides)
+
+            return self.run_script_desc(sdesc, sname, proj, args[1:] or None)
+
+        # This is not a script, so we run the nvp command line directly as a regular command:
+        py_path = self.get_component("tools").get_tool_path("python")
+        cmd_desc = {key: val for key, val in desc.items() if not self.is_cmd_key(key)}
+        cmd_desc["cmd"] = [py_path, self.get_path(self.ctx.get_root_dir(), "cli.py")] + args
+        return self.run_command_desc(cmd_desc, script_name, proj)
+
+    def run_command_desc(self, desc, script_name: str, proj: NVPProject | None, script_args=None, shell_split=False):
+        """Run the command of a given script desc.
+
+        The PATH is restored when the command is done, so that a script sequence doesn't leak the
+        settings of one command into the next ones.
+        If shell_split is True, a 'cmd' string is split honoring the quotes (instead of on each space)."""
+        saved_path = os.environ.get("PATH")
+        try:
+            return self._run_command_desc(desc, script_name, proj, script_args, shell_split)
+        finally:
+            if saved_path is not None:
+                os.environ["PATH"] = saved_path
+
+    def _run_command_desc(self, desc, script_name: str, proj: NVPProject | None, script_args, shell_split):
+        """Implementation of run_command_desc"""
+
+        cmd = self.ctx.resolve_object(desc, "cmd")
+        self.check(cmd is not None, "No command defined for script '%s'.", script_name)
+
+        hlocs = self.get_base_placeholders(desc, script_name, proj)
 
         # check if we should use python in this command:
         tools = self.get_component("tools")
@@ -286,19 +511,11 @@ class ScriptRunner(NVPComponent):
             hlocs["${NODE}"] = node_path
             hlocs["${NPM}"] = f"{node_path} {node_root_dir}/node_modules/npm/bin/npm-cli.js"
 
-        sparams = self.get_script_parameters()
-        # logger.info("Using script parameters: %s", sparams)
-        for pname, pvalue in sparams.items():
-            hlocs[f"${{{pname}}}"] = self.fill_placeholders(pvalue, hlocs)
-
-        if "params" in desc:
-            params = desc["params"]
-            for pname, pvalue in params.items():
-                hlocs[f"${{{pname}}}"] = self.fill_placeholders(pvalue, hlocs)
+        self.add_param_placeholders(hlocs, desc)
 
         if isinstance(cmd, str):
             cmd = self.fill_placeholders(cmd, hlocs)
-            cmd = cmd.split(" ")
+            cmd = self.split_command(cmd) if shell_split else cmd.split(" ")
         else:
             cmd = [self.fill_placeholders(elem, hlocs) for elem in cmd]
 
@@ -373,9 +590,14 @@ class ScriptRunner(NVPComponent):
             cmd += ["--help"]
 
         logfile = None
+        own_logfile = None
         if "log_file" in desc:
             filename = self.fill_placeholders(desc["log_file"], hlocs)
-            logfile = open(filename, "w", encoding="utf-8")
+            own_logfile = open(filename, "w", encoding="utf-8")
+            logfile = own_logfile
+        elif len(self.log_stack) > 0:
+            # Write the outputs in the log file of the script sequence we are running in:
+            logfile = self.log_stack[-1]
 
         lockfile = None
         if "lock_file" in desc:
@@ -460,8 +682,8 @@ class ScriptRunner(NVPComponent):
 
             logger.info("Restarting %s...", script_name)
 
-        if logfile is not None:
-            logfile.close()
+        if own_logfile is not None:
+            own_logfile.close()
 
         # Remove the lock file if any:
         if lockfile is not None:

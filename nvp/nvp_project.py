@@ -1,6 +1,7 @@
 """NVP project class"""
 
 import logging
+import os
 import sys
 from importlib import import_module
 
@@ -58,22 +59,22 @@ class NVPProject(NVPObject):
                     logger.error("Cannot load project %s: exception: %s", self.get_name(False), str(err))
 
             # Check if we have subprojects:
+            # Each entry is either a config file or a folder (in which case all the .yml files in that
+            # folder are loaded as sub projects):
             sub_projects = self.config.get("sub_projects", [])
-            for sproj_cfg in sub_projects:
-                # check if this is an absolute path:
-
-                if not self.is_absolute_path(sproj_cfg):
-                    # Prepend this project path:
-                    sproj_cfg = self.get_path(proj_path, sproj_cfg)
-
-                if not self.file_exists(sproj_cfg):
-                    logger.info("Ignoring missing sub_project at %s", sproj_cfg)
-                    continue
-
+            for sproj_cfg in self.resolve_sub_project_files(proj_path, sub_projects):
                 # Read that config file:
                 scfg = self.read_yaml(sproj_cfg)
 
+                if not scfg:
+                    logger.debug("Ignoring empty sub_project file %s", sproj_cfg)
+                    continue
+
                 scfg["parent_root_dir"] = proj_path
+
+                if "names" not in scfg:
+                    # Add the names from the parent project:
+                    scfg["names"] = self.config["names"]
 
                 # Ensure we have the project_root_dir set in that config:
                 if "project_root_dir" in scfg:
@@ -84,10 +85,6 @@ class NVPProject(NVPObject):
                     sub_root_dir = self.fill_placeholders(sub_root_dir, hlocs)
                     scfg["project_root_dir"] = sub_root_dir
                     logger.info("Found project root dir for %s: %s", scfg["names"][0], sub_root_dir)
-
-                if "names" not in scfg:
-                    # Add the names from the parent project:
-                    scfg["names"] = self.config["names"]
 
                 # if we had no project root dir in the config then we can build one using the provided project names:
                 if "project_root_dir" not in scfg:
@@ -122,6 +119,44 @@ class NVPProject(NVPObject):
 
         # Keep track of the scripts:
         self.scripts = self.config.get("scripts", {})
+
+    def resolve_sub_project_files(self, proj_path, entries):
+        """Expand the 'sub_projects' entries into the list of sub project config files to load.
+
+        Each entry can be either:
+        - a path to a .yml config file,
+        - a path to a folder: all the .yml files directly in that folder are used (sorted by name).
+
+        Relative paths are resolved from the project root dir. Missing paths are ignored and
+        a given file is only returned once, even if it is referenced multiple times."""
+
+        files = []
+        seen = set()
+
+        def add_file(fpath):
+            key = os.path.normcase(os.path.abspath(fpath))
+            if key not in seen:
+                seen.add(key)
+                files.append(fpath)
+
+        for entry in entries or []:
+            # check if this is an absolute path:
+            if not self.is_absolute_path(entry):
+                # Prepend this project path:
+                entry = self.get_path(proj_path, entry)
+
+            if self.dir_exists(entry):
+                names = [fname for fname in self.get_all_files(entry, r"\.yml$") if not fname.startswith(".")]
+                if len(names) == 0:
+                    logger.info("No .yml file found in sub_project folder %s", entry)
+                for fname in sorted(names):
+                    add_file(self.get_path(entry, fname))
+            elif self.file_exists(entry):
+                add_file(entry)
+            else:
+                logger.info("Ignoring missing sub_project at %s", entry)
+
+        return files
 
     def has_name(self, pname):
         """Check if this project has the given name"""
