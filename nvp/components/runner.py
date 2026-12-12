@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -22,6 +23,23 @@ def register_component(ctx: NVPContext):
     ctx.register_component("runner", comp)
 
 
+class TeeFile:
+    """Minimal file-like object writing everything it receives in multiple files"""
+
+    def __init__(self, *files):
+        self.files = files
+
+    def write(self, content):
+        """Write the content in all the files"""
+        for fobj in self.files:
+            fobj.write(content)
+
+    def flush(self):
+        """Flush all the files"""
+        for fobj in self.files:
+            fobj.flush()
+
+
 class ScriptRunner(NVPComponent):
     """ScriptRunner component used to run scripts commands on the sub projects"""
 
@@ -35,7 +53,8 @@ class ScriptRunner(NVPComponent):
         self.script_stack = []
 
         # Log files opened by the scripts (with "cmds") currently running: the commands executed
-        # by a script sequence write their outputs in the log file of that sequence (if any).
+        # by a script sequence write their outputs in the log file of that sequence (if any),
+        # in addition to their own log file if they have one.
         self.log_stack = []
 
         # Also extend the parser:
@@ -368,8 +387,11 @@ class ScriptRunner(NVPComponent):
 
         try:
             if "log_file" in desc:
-                logfile = open(self.fill_placeholders(desc["log_file"], hlocs), "w", encoding="utf-8")
-                self.log_stack.append(logfile)
+                logfile = self.open_log_file(self.fill_placeholders(desc["log_file"], hlocs))
+
+                # If we are inside another sequence, the outer log file also gets our outputs:
+                outer = self.log_stack[-1] if len(self.log_stack) > 0 else None
+                self.log_stack.append(TeeFile(logfile, outer) if outer is not None else logfile)
 
             for idx, entry in enumerate(entries):
                 rcode = self.run_sequence_entry(self.merge_desc(base_desc, entry), entry, script_name, proj, idx, num)
@@ -408,10 +430,12 @@ class ScriptRunner(NVPComponent):
 
         words = cmd if isinstance(cmd, list) else cmd.split()
         self.check(len(words) > 0, "Script '%s': empty command in entry #%d.", script_name, idx + 1)
-        logger.info("[%s] (%d/%d) %s", script_name, idx + 1, num, cmd)
+
+        # Header displayed (console + log file) just before running the command:
+        header = f"Running command {idx + 1}/{num}:"
 
         if words[0] != "nvp":
-            return self.run_command_desc(desc, script_name, proj, shell_split=True)
+            return self.run_command_desc(desc, script_name, proj, shell_split=True, header=header)
 
         # This is a call to nvp: fill the placeholders and split the arguments.
         hlocs = self.get_base_placeholders(desc, script_name, proj)
@@ -423,6 +447,13 @@ class ScriptRunner(NVPComponent):
             words = [self.fill_placeholders(elem, hlocs) for elem in cmd]
 
         args = words[1:]
+
+        # Note: for the nvp commands the header is displayed here, the command content is the nvp call itself:
+        text = f"{header} '{self.format_command(words)}'"
+        logger.info(text)
+        if len(self.log_stack) > 0:
+            self.log_stack[-1].write(text + "\n")
+            self.log_stack[-1].flush()
 
         if len(args) > 0 and self.has_script(args[0]):
             # Run that script directly. It uses its own settings, only updated with the overrides
@@ -443,20 +474,34 @@ class ScriptRunner(NVPComponent):
         cmd_desc["cmd"] = [py_path, self.get_path(self.ctx.get_root_dir(), "cli.py")] + args
         return self.run_command_desc(cmd_desc, script_name, proj)
 
-    def run_command_desc(self, desc, script_name: str, proj: NVPProject | None, script_args=None, shell_split=False):
+    def open_log_file(self, filename):
+        """Open a log file for writing, creating its parent folder first if needed"""
+        folder = self.get_parent_folder(filename)
+        if folder != "":
+            self.make_folder(folder)
+        return open(filename, "w", encoding="utf-8")
+
+    def format_command(self, cmd):
+        """Convert a list of command arguments into a string for display (arguments with spaces are quoted)"""
+        return subprocess.list2cmdline(cmd)
+
+    def run_command_desc(
+        self, desc, script_name: str, proj: NVPProject | None, script_args=None, shell_split=False, header=None
+    ):
         """Run the command of a given script desc.
 
         The PATH is restored when the command is done, so that a script sequence doesn't leak the
         settings of one command into the next ones.
-        If shell_split is True, a 'cmd' string is split honoring the quotes (instead of on each space)."""
+        If shell_split is True, a 'cmd' string is split honoring the quotes (instead of on each space).
+        If a header is provided, it is displayed with the final command, in the console and the log file."""
         saved_path = os.environ.get("PATH")
         try:
-            return self._run_command_desc(desc, script_name, proj, script_args, shell_split)
+            return self._run_command_desc(desc, script_name, proj, script_args, shell_split, header)
         finally:
             if saved_path is not None:
                 os.environ["PATH"] = saved_path
 
-    def _run_command_desc(self, desc, script_name: str, proj: NVPProject | None, script_args, shell_split):
+    def _run_command_desc(self, desc, script_name: str, proj: NVPProject | None, script_args, shell_split, header):
         """Implementation of run_command_desc"""
 
         cmd = self.ctx.resolve_object(desc, "cmd")
@@ -593,11 +638,13 @@ class ScriptRunner(NVPComponent):
         own_logfile = None
         if "log_file" in desc:
             filename = self.fill_placeholders(desc["log_file"], hlocs)
-            own_logfile = open(filename, "w", encoding="utf-8")
+            own_logfile = self.open_log_file(filename)
             logfile = own_logfile
-        elif len(self.log_stack) > 0:
-            # Write the outputs in the log file of the script sequence we are running in:
-            logfile = self.log_stack[-1]
+
+        if len(self.log_stack) > 0:
+            # Also write the outputs in the log file of the script sequence we are running in:
+            shared = self.log_stack[-1]
+            logfile = TeeFile(own_logfile, shared) if own_logfile is not None else shared
 
         lockfile = None
         if "lock_file" in desc:
@@ -615,6 +662,13 @@ class ScriptRunner(NVPComponent):
 
         # Execute that command:
         logger.debug("Executing script command: %s (cwd=%s)", cmd, cwd)
+
+        if header is not None:
+            text = f"{header} '{self.format_command(cmd)}'"
+            logger.info(text)
+            if logfile is not None:
+                logfile.write(text + "\n")
+                logfile.flush()
 
         auto_restart = desc.get("auto_restart", False)
         notify = self.config.get("notify_script_errors", True)
