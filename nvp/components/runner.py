@@ -319,7 +319,9 @@ class ScriptRunner(NVPComponent):
 
         Each entry in 'cmds' is either a command (string or list of arguments), or a dict with a 'cmd' entry
         and the settings overriding the ones of the script for that command only.
-        A command starting with 'nvp' runs the corresponding nvp script/command."""
+        A command starting with 'nvp' runs the corresponding nvp script/command.
+
+        The duration of each command and of the whole sequence is logged."""
 
         cmds = desc["cmds"]
         self.check(
@@ -329,7 +331,9 @@ class ScriptRunner(NVPComponent):
             isinstance(cmds, list) and len(cmds) > 0, "Script '%s': 'cmds' should be a non-empty list.", script_name
         )
         self.check(
-            not desc.get("auto_restart", False), "Script '%s': 'auto_restart' is not supported with 'cmds'.", script_name
+            not desc.get("auto_restart", False),
+            "Script '%s': 'auto_restart' is not supported with 'cmds'.",
+            script_name,
         )
         self.check(
             not script_args,
@@ -393,8 +397,17 @@ class ScriptRunner(NVPComponent):
                 outer = self.log_stack[-1] if len(self.log_stack) > 0 else None
                 self.log_stack.append(TeeFile(logfile, outer) if outer is not None else logfile)
 
+            seq_start = time.time()
             for idx, entry in enumerate(entries):
+                cmd_start = time.time()
                 rcode = self.run_sequence_entry(self.merge_desc(base_desc, entry), entry, script_name, proj, idx, num)
+                self.info(
+                    "Script '%s': command %d/%d took %s.",
+                    script_name,
+                    idx + 1,
+                    num,
+                    self.format_duration(time.time() - cmd_start),
+                )
 
                 if rcode is None or rcode != 0:
                     rcode = rcode or 1
@@ -406,6 +419,12 @@ class ScriptRunner(NVPComponent):
                         rcode,
                     )
                     break
+
+            self.info(
+                "Script '%s': sequence took %s.",
+                script_name,
+                self.format_duration(time.time() - seq_start),
+            )
         finally:
             self.script_stack.pop()
 
@@ -484,6 +503,16 @@ class ScriptRunner(NVPComponent):
     def format_command(self, cmd):
         """Convert a list of command arguments into a string for display (arguments with spaces are quoted)"""
         return subprocess.list2cmdline(cmd)
+
+    def format_duration(self, duration):
+        """Format a duration in seconds for display"""
+        if duration < 60:
+            return f"{duration:.2f} secs"
+        minutes, secs = divmod(duration, 60)
+        if minutes < 60:
+            return f"{int(minutes)}m {secs:.0f}s"
+        hours, minutes = divmod(int(minutes), 60)
+        return f"{hours}h {minutes}m {secs:.0f}s"
 
     def run_command_desc(
         self, desc, script_name: str, proj: NVPProject | None, script_args=None, shell_split=False, header=None
