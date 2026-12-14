@@ -201,11 +201,15 @@ class DevUtils(NVPComponent):
 
     @staticmethod
     def _relative_to_root(full_path, root):
-        """Return *full_path* relative to *root* (forward slashes), or None if it is not under it."""
-        full = os.path.normcase(os.path.abspath(full_path))
-        base = os.path.normcase(os.path.abspath(root))
+        """Return *full_path* relative to *root* (forward slashes), or None if it is not under it.
+
+        normcase() is only used to compare: on Windows it lowercases the whole path, so the
+        returned path must be built from the original paths to keep the case of the files.
+        """
+        full = os.path.abspath(full_path)
+        base = os.path.abspath(root)
         try:
-            if os.path.commonpath([full, base]) != base:
+            if os.path.normcase(os.path.commonpath([full, base])) != os.path.normcase(base):
                 return None
         except ValueError:  # different drives on Windows
             return None
